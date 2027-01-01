@@ -240,16 +240,8 @@ async fn run_cleanup_worker(
 }
 
 async fn cleanup_one_batch(request: &PinCleanupRequest) -> bool {
-    let local_more = if request.cleanup_local {
-        cleanup_local_pass(request).await
-    } else {
-        false
-    };
-    let remote_more = if request.remote_service.is_some() {
-        cleanup_remote_pass(request).await
-    } else {
-        false
-    };
+    let local_more = request.cleanup_local && cleanup_local_pass(request).await;
+    let remote_more = request.remote_service.is_some() && cleanup_remote_pass(request).await;
     local_more || remote_more
 }
 

@@ -147,14 +147,22 @@ impl Did {
     }
 }
 
-impl TryFrom<&str> for Did {
-    type Error = MaError;
+impl core::str::FromStr for Did {
+    type Err = MaError;
 
     /// Parse any valid DID URL.  A bare DID (no fragment) is a valid DID URL
     /// per W3C DID Core §3.2 — the fragment is optional.
-    fn try_from(value: &str) -> Result<Self> {
+    fn from_str(value: &str) -> Result<Self> {
         let (ipns, fragment) = Self::parse(value)?;
         Ok(Self { ipns, fragment })
+    }
+}
+
+impl TryFrom<&str> for Did {
+    type Error = MaError;
+
+    fn try_from(value: &str) -> Result<Self> {
+        value.parse()
     }
 }
 
@@ -264,6 +272,14 @@ mod tests {
     fn try_from_accepts_valid_fragment() {
         let did = Did::try_from(URL).unwrap();
         assert_eq!(did.fragment.as_deref(), Some("lobby"));
+    }
+
+    #[test]
+    fn from_str_matches_try_from() {
+        let parsed: Did = URL.parse().unwrap();
+        assert_eq!(parsed, Did::try_from(URL).unwrap());
+        assert!(BARE.parse::<Did>().unwrap().is_bare());
+        assert!("not-a-did".parse::<Did>().is_err());
     }
 
     #[test]
