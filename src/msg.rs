@@ -626,6 +626,10 @@ impl Envelope {
         ciborium::de::from_reader(bytes).map_err(|error| MaError::CborDecode(error.to_string()))
     }
 
+    /// Decrypt the envelope and verify the message signature.
+    ///
+    /// Freshness, expiry bounds and replay are separate receiver checks: use
+    /// [`Envelope::open_with_replay_guard`] to enforce them.
     pub fn open(
         &self,
         recipient_key: &EncryptionKey,
@@ -635,7 +639,7 @@ impl Envelope {
 
         let shared_secret = recipient_key.decapsulate(&self.ml_kem_ciphertext)?;
         let headers = self.decrypt_headers(&shared_secret)?;
-        headers.validate()?;
+        headers.validate_structure()?;
         let content = self.decrypt_content(&shared_secret)?;
 
         let mut message = Message::from_headers(headers)?;
@@ -650,7 +654,7 @@ impl Envelope {
 
         let shared_secret = recipient_key.decapsulate(&self.ml_kem_ciphertext)?;
         let headers = self.decrypt_headers(&shared_secret)?;
-        headers.validate()?;
+        headers.validate_structure()?;
         let content = self.decrypt_content(&shared_secret)?;
 
         let mut message = Message::from_headers(headers)?;
