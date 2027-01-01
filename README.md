@@ -312,7 +312,7 @@ the same obligation for a modified version offered to users over a network.
 That is deliberate: changes to `ma-core` are meant to flow back.
 
 This does not restrict the `did:ma` standard itself. The specification is
-published separately in [ma-spec](https://github.com/bahner/ma-spec) and
+published separately in [ma-spec](https://github.com/ma-dojo/ma-spec) and
 permits independent implementations under any terms.
 
 Contributions are accepted under the [Contributor Licence Agreement](CLA.md);
