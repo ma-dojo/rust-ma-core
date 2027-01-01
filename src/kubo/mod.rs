@@ -14,14 +14,7 @@ mod pinning;
 mod resolver;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "kubo"))]
-pub use kubo::IpnsPublishOptions;
-#[cfg(all(not(target_arch = "wasm32"), feature = "kubo"))]
-pub(crate) use kubo::{
-    dag_put_cbor, import_key, list_keys, name_publish_with_retry, pin_add_named, wait_for_api,
-};
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "kubo"))]
-pub use kubo::{cat_bytes, ipfs_add, remote_pin_add_named};
+pub use kubo::{IpnsPublishOptions, KuboClient, KuboKey, DEFAULT_KUBO_TIMEOUT};
 #[cfg(all(not(target_arch = "wasm32"), feature = "kubo"))]
 pub use pinning::{
     delete_local_pins_named_in_background, delete_remote_pins_named_in_background,

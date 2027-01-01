@@ -9,6 +9,8 @@ use std::{
 use tokio::{sync::mpsc, time::Duration};
 use tracing::{debug, warn};
 
+use super::kubo::KuboClient;
+
 const DEFAULT_QUEUE_CAPACITY: usize = 64;
 const CLEANUP_YIELD: Duration = Duration::from_millis(100);
 
@@ -30,7 +32,8 @@ fn stale_pins(pins: Vec<String>, protected_cid: &str) -> Vec<String> {
 /// A fully confirmed pin that must never be removed by a cleanup job.
 #[derive(Clone, Debug)]
 pub struct PinCleanupRequest {
-    pub kubo_url: String,
+    /// Kubo endpoint and timeout for every request the cleanup makes.
+    pub kubo: KuboClient,
     pub name: String,
     pub protected_cid: String,
     pub cleanup_local: bool,
@@ -66,7 +69,7 @@ impl Hash for PinCleanupKey {
 impl From<&PinCleanupRequest> for PinCleanupKey {
     fn from(request: &PinCleanupRequest) -> Self {
         Self {
-            kubo_url: request.kubo_url.clone(),
+            kubo_url: request.kubo.kubo_url().to_string(),
             name: request.name.clone(),
             cleanup_local: request.cleanup_local,
             remote_service: request.remote_service.clone(),
@@ -152,12 +155,12 @@ impl Default for PinCleanupScheduler {
 /// until no stale pins remain. A full queue drops this pass and a later
 /// publication may schedule another.
 pub fn delete_local_pins_named_in_background(
-    kubo_url: impl Into<String>,
+    kubo: KuboClient,
     name: impl Into<String>,
     protected_cid: impl Into<String>,
 ) -> bool {
     PinCleanupScheduler::global().schedule(PinCleanupRequest {
-        kubo_url: kubo_url.into(),
+        kubo,
         name: name.into(),
         protected_cid: protected_cid.into(),
         cleanup_local: true,
@@ -172,13 +175,13 @@ pub fn delete_local_pins_named_in_background(
 /// [`remote_pin_replace_named`], which pins the current CID and schedules this
 /// cleanup in one call. This does not remove local pins.
 pub fn delete_remote_pins_named_in_background(
-    kubo_url: impl Into<String>,
+    kubo: KuboClient,
     service: impl Into<String>,
     name: impl Into<String>,
     protected_cid: impl Into<String>,
 ) -> bool {
     PinCleanupScheduler::global().schedule(PinCleanupRequest {
-        kubo_url: kubo_url.into(),
+        kubo,
         name: name.into(),
         protected_cid: protected_cid.into(),
         cleanup_local: false,
@@ -193,14 +196,14 @@ pub fn delete_remote_pins_named_in_background(
 /// background worker removes stale CIDs with that exact name. Returns whether
 /// cleanup was scheduled.
 pub async fn remote_pin_replace_named(
-    kubo_url: &str,
+    kubo: &KuboClient,
     service: &str,
     name: &str,
     cid: &str,
     overwrite: bool,
 ) -> anyhow::Result<bool> {
-    crate::kubo::kubo::remote_pin_add_named(kubo_url, service, cid, name).await?;
-    Ok(overwrite && delete_remote_pins_named_in_background(kubo_url, service, name, cid))
+    kubo.remote_pin_add_named(service, cid, name).await?;
+    Ok(overwrite && delete_remote_pins_named_in_background(kubo.clone(), service, name, cid))
 }
 
 async fn run_cleanup_worker(
@@ -252,26 +255,20 @@ async fn cleanup_one_batch(request: &PinCleanupRequest) -> bool {
 
 async fn cleanup_local_pass(request: &PinCleanupRequest) -> bool {
     let temp_name = in_flight_pin_name(&request.name);
-    let final_pins = match crate::kubo::kubo::list_named_recursive_pins(
-        &request.kubo_url,
-        &request.name,
-    )
-    .await
-    {
+    let final_pins = match request.kubo.list_named_recursive_pins(&request.name).await {
         Ok(pins) => pins,
         Err(error) => {
             warn!(name = %request.name, error = %error, "local old-pin lookup failed");
             return false;
         }
     };
-    let temp_pins =
-        match crate::kubo::kubo::list_named_recursive_pins(&request.kubo_url, &temp_name).await {
-            Ok(pins) => pins,
-            Err(error) => {
-                warn!(name = %temp_name, error = %error, "local in-flight pin lookup failed");
-                return false;
-            }
-        };
+    let temp_pins = match request.kubo.list_named_recursive_pins(&temp_name).await {
+        Ok(pins) => pins,
+        Err(error) => {
+            warn!(name = %temp_name, error = %error, "local in-flight pin lookup failed");
+            return false;
+        }
+    };
 
     let mut all_pins = final_pins.clone();
     all_pins.extend(temp_pins);
@@ -279,7 +276,7 @@ async fn cleanup_local_pass(request: &PinCleanupRequest) -> bool {
     if !stale.is_empty() {
         let mut removed_any = false;
         for cid in stale {
-            match crate::kubo::kubo::pin_rm(&request.kubo_url, &cid).await {
+            match request.kubo.pin_rm(&cid).await {
                 Ok(()) => removed_any = true,
                 Err(error) => {
                     warn!(name = %request.name, cid = %cid, error = %error, "local old-pin cleanup failed");
@@ -293,12 +290,10 @@ async fn cleanup_local_pass(request: &PinCleanupRequest) -> bool {
     // Clean: finalise by renaming the in-flight pin to the requested name.
     // On failure the in-flight pin still protects the data for a later pass.
     if !final_pins.iter().any(|cid| cid == &request.protected_cid) {
-        if let Err(error) = crate::kubo::kubo::pin_add_named(
-            &request.kubo_url,
-            &request.protected_cid,
-            &request.name,
-        )
-        .await
+        if let Err(error) = request
+            .kubo
+            .pin_add_named(&request.protected_cid, &request.name)
+            .await
         {
             warn!(name = %request.name, cid = %request.protected_cid, error = %error, "local pin finalisation failed");
         }
@@ -311,12 +306,10 @@ async fn cleanup_remote_pass(request: &PinCleanupRequest) -> bool {
         return false;
     };
     let temp_name = in_flight_pin_name(&request.name);
-    let final_pins = match crate::kubo::kubo::list_named_remote_pins(
-        &request.kubo_url,
-        service,
-        &request.name,
-    )
-    .await
+    let final_pins = match request
+        .kubo
+        .list_named_remote_pins(service, &request.name)
+        .await
     {
         Ok(pins) => pins,
         Err(error) => {
@@ -324,12 +317,10 @@ async fn cleanup_remote_pass(request: &PinCleanupRequest) -> bool {
             return false;
         }
     };
-    let temp_pins = match crate::kubo::kubo::list_named_remote_pins(
-        &request.kubo_url,
-        service,
-        &temp_name,
-    )
-    .await
+    let temp_pins = match request
+        .kubo
+        .list_named_remote_pins(service, &temp_name)
+        .await
     {
         Ok(pins) => pins,
         Err(error) => {
@@ -347,7 +338,9 @@ async fn cleanup_remote_pass(request: &PinCleanupRequest) -> bool {
             .map(|cid| (cid, request.name.as_str()))
             .chain(stale_temp.iter().map(|cid| (cid, temp_name.as_str())))
         {
-            match crate::kubo::kubo::remote_pin_rm_named(&request.kubo_url, service, cid, pin_name)
+            match request
+                .kubo
+                .remote_pin_rm_named(service, cid, pin_name)
                 .await
             {
                 Ok(()) => removed_any = true,
@@ -365,34 +358,25 @@ async fn cleanup_remote_pass(request: &PinCleanupRequest) -> bool {
     // temporary record before recreating it under the requested name.
     if temp_pins.iter().any(|cid| cid == &request.protected_cid) {
         if !final_pins.iter().any(|cid| cid == &request.protected_cid) {
-            if let Err(error) = crate::kubo::kubo::remote_pin_rm_named(
-                &request.kubo_url,
-                service,
-                &request.protected_cid,
-                &temp_name,
-            )
-            .await
+            if let Err(error) = request
+                .kubo
+                .remote_pin_rm_named(service, &request.protected_cid, &temp_name)
+                .await
             {
                 warn!(name = %temp_name, service, cid = %request.protected_cid, error = %error, "legacy in-flight pin removal failed");
                 return false;
             }
-            if let Err(error) = crate::kubo::kubo::remote_pin_add_named(
-                &request.kubo_url,
-                service,
-                &request.protected_cid,
-                &request.name,
-            )
-            .await
+            if let Err(error) = request
+                .kubo
+                .remote_pin_add_named(service, &request.protected_cid, &request.name)
+                .await
             {
                 warn!(name = %request.name, service, cid = %request.protected_cid, error = %error, "legacy pin migration failed");
             }
-        } else if let Err(error) = crate::kubo::kubo::remote_pin_rm_named(
-            &request.kubo_url,
-            service,
-            &request.protected_cid,
-            &temp_name,
-        )
-        .await
+        } else if let Err(error) = request
+            .kubo
+            .remote_pin_rm_named(service, &request.protected_cid, &temp_name)
+            .await
         {
             warn!(name = %temp_name, service, cid = %request.protected_cid, error = %error, "legacy in-flight pin removal failed");
         }

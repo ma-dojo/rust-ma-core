@@ -89,8 +89,9 @@ pub mod key;
 mod kubo;
 #[cfg(all(feature = "kubo", not(target_arch = "wasm32")))]
 pub use kubo::{
-    cat_bytes, delete_local_pins_named_in_background, delete_remote_pins_named_in_background,
-    in_flight_pin_name, ipfs_add, remote_pin_add_named, remote_pin_replace_named, KuboDidResolver,
+    delete_local_pins_named_in_background, delete_remote_pins_named_in_background,
+    in_flight_pin_name, remote_pin_replace_named, KuboClient, KuboDidResolver, KuboKey,
+    DEFAULT_KUBO_TIMEOUT,
 };
 pub mod msg;
 mod multiformat;

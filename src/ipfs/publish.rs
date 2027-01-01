@@ -15,9 +15,8 @@ use web_time::Duration;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "kubo"))]
 use crate::kubo::{
-    dag_put_cbor, import_key, in_flight_pin_name, list_keys, name_publish_with_retry,
-    pin_add_named, remote_pin_add_named, wait_for_api, IpnsPublishOptions, PinCleanupRequest,
-    PinCleanupScheduler,
+    in_flight_pin_name, IpnsPublishOptions, KuboClient, PinCleanupRequest, PinCleanupScheduler,
+    DEFAULT_KUBO_TIMEOUT,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "kubo"))]
 use reqwest::Url;
@@ -147,6 +146,8 @@ pub struct DidDocumentPublishOptions {
     pub key_parts: Vec<String>,
     /// IPNS publication settings.
     pub ipns: IpnsPublishOptions,
+    /// Per-request HTTP timeout for every Kubo call this publish makes.
+    pub timeout: Duration,
     /// Number of bounded retries for IPNS and remote pinning.
     pub attempts: u32,
     /// Initial Fibonacci retry delay.
@@ -163,6 +164,7 @@ impl Default for DidDocumentPublishOptions {
         Self {
             key_parts: Vec::new(),
             ipns: IpnsPublishOptions::default(),
+            timeout: DEFAULT_KUBO_TIMEOUT,
             attempts: 3,
             initial_backoff: Duration::from_secs(1),
             remote_pin: None,
@@ -287,7 +289,7 @@ impl IpfsDidPublisher {
         &self,
         message_cbor: &[u8],
     ) -> Result<IpfsPublishDidResponse> {
-        handle_ipfs_publish(&self.kubo_url, message_cbor).await
+        handle_ipfs_publish(&KuboClient::new(&self.kubo_url), message_cbor).await
     }
 
     pub async fn publish_document(
@@ -296,8 +298,9 @@ impl IpfsDidPublisher {
         ipns_private_key: Zeroizing<Vec<u8>>,
         options: DidDocumentPublishOptions,
     ) -> Result<PublishedDidDocument> {
+        let kubo = KuboClient::with_timeout(&self.kubo_url, options.timeout);
         publish_did_document_to_kubo(
-            &self.kubo_url,
+            &kubo,
             PinCleanupScheduler::global(),
             did_document,
             ipns_private_key,
@@ -307,7 +310,7 @@ impl IpfsDidPublisher {
     }
 
     pub async fn wait_until_ready(&self, attempts: u32) -> Result<()> {
-        wait_for_api(&self.kubo_url, attempts).await
+        KuboClient::new(&self.kubo_url).wait_for_api(attempts).await
     }
 }
 
@@ -449,7 +452,7 @@ pub fn validate_ipfs_request(message: &Message) -> Result<ValidatedIpfsStore> {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "kubo"))]
 async fn publish_did_document_to_kubo(
-    kubo_url: &str,
+    kubo: &KuboClient,
     cleanup: &PinCleanupScheduler,
     did_document: Vec<u8>,
     ipns_private_key: Zeroizing<Vec<u8>>,
@@ -467,7 +470,8 @@ async fn publish_did_document_to_kubo(
         options.key_parts.iter().map(String::as_str).collect()
     };
     let key_name = ipns_key_name_for_parts(&key_parts, &document_ipns_id);
-    let existing_key = list_keys(kubo_url)
+    let existing_key = kubo
+        .list_keys()
         .await?
         .into_iter()
         .find(|k| k.name == key_name);
@@ -497,7 +501,7 @@ async fn publish_did_document_to_kubo(
         let protobuf_key = keypair
             .to_protobuf_encoding()
             .map_err(|e| anyhow!("failed to encode ipns key: {}", e))?;
-        let imported = import_key(kubo_url, &key_name, protobuf_key).await?;
+        let imported = kubo.import_key(&key_name, protobuf_key).await?;
         if imported.id.trim() != document_ipns_id {
             return Err(anyhow!(
                 "imported key IPNS id '{}' does not match document DID IPNS '{}'",
@@ -520,10 +524,9 @@ async fn publish_did_document_to_kubo(
     } else {
         pin_name.clone()
     };
-    let published_cid = dag_put_cbor(kubo_url, did_document, false).await?;
-    pin_add_named(kubo_url, &published_cid, &add_name).await?;
-    name_publish_with_retry(
-        kubo_url,
+    let published_cid = kubo.dag_put_cbor(did_document, false).await?;
+    kubo.pin_add_named(&published_cid, &add_name).await?;
+    kubo.name_publish_with_retry(
         &key_name,
         &document_ipns_id,
         &published_cid,
@@ -534,8 +537,7 @@ async fn publish_did_document_to_kubo(
     .await?;
 
     let (cleanup_scheduled, remote_pin) =
-        confirm_pins_and_schedule_cleanup(kubo_url, cleanup, pin_name, &published_cid, options)
-            .await;
+        confirm_pins_and_schedule_cleanup(kubo, cleanup, pin_name, &published_cid, options).await;
 
     Ok(PublishedDidDocument {
         cid: published_cid,
@@ -549,7 +551,7 @@ async fn publish_did_document_to_kubo(
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "kubo"))]
 async fn confirm_pins_and_schedule_cleanup(
-    kubo_url: &str,
+    kubo: &KuboClient,
     cleanup: &PinCleanupScheduler,
     pin_name: String,
     published_cid: &str,
@@ -557,7 +559,7 @@ async fn confirm_pins_and_schedule_cleanup(
 ) -> (bool, Option<RemotePinStatus>) {
     let (remote_pin, remote_service) = match options.remote_pin {
         Some(remote) => match remote_pin_with_retry(
-            kubo_url,
+            kubo,
             &remote,
             published_cid,
             options.attempts,
@@ -582,7 +584,7 @@ async fn confirm_pins_and_schedule_cleanup(
     };
     let cleanup_scheduled = options.overwrite
         && cleanup.schedule(PinCleanupRequest {
-            kubo_url: kubo_url.to_string(),
+            kubo: kubo.clone(),
             name: pin_name,
             protected_cid: published_cid.to_string(),
             cleanup_local: true,
@@ -598,7 +600,7 @@ async fn confirm_pins_and_schedule_cleanup(
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "kubo"))]
 async fn remote_pin_with_retry(
-    kubo_url: &str,
+    kubo: &KuboClient,
     remote: &RemotePinOptions,
     cid: &str,
     attempts: u32,
@@ -611,7 +613,10 @@ async fn remote_pin_with_retry(
     let mut previous_delay = Duration::ZERO;
     let mut last_error = None;
     for attempt in 1..=attempts {
-        match remote_pin_add_named(kubo_url, &remote.service, cid, &remote.name).await {
+        match kubo
+            .remote_pin_add_named(&remote.service, cid, &remote.name)
+            .await
+        {
             Ok(()) => return Ok(()),
             Err(error) => last_error = Some(error),
         }
@@ -627,13 +632,13 @@ async fn remote_pin_with_retry(
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "kubo"))]
 pub async fn handle_ipfs_publish(
-    kubo_url: &str,
+    kubo: &KuboClient,
     message_cbor: &[u8],
 ) -> Result<IpfsPublishDidResponse> {
     let validated = validate_identity_publish_request(message_cbor)?;
 
     let published = publish_did_document_to_kubo(
-        kubo_url,
+        kubo,
         PinCleanupScheduler::global(),
         validated.document_bytes,
         Zeroizing::new(validated.ipns_secret_key),

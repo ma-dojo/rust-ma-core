@@ -51,7 +51,8 @@ src/
                         validate_identity_publish_request, validate_ipfs_request
   iroh/               — internal iroh QUIC backend (not public API)
   key.rs              — SigningKey, EncryptionKey
-  kubo/               — internal Kubo RPC client (not public API)
+  kubo/               — Kubo RPC client: KuboClient (url + per-request timeout),
+                        pin cleanup, KuboDidResolver
   msg.rs              — Message, Envelope, ReplayGuard, Headers
   multiformat.rs      — codec constants (CODEC_*)
   outbox.rs           — Outbox (iroh feature)
@@ -91,7 +92,16 @@ are additionally guarded by `#[cfg(not(target_arch = "wasm32"))]`.
 - `Message::new` and `Message::new_with_exp` take `content: &[u8]`.
   Call sites must pass a reference or byte literal, not `.to_vec()`.
 - Do not re-export internal kubo helpers (`dag_put`, `import_key`, …) through
-  the public API. They live in `src/kubo/` which is `pub(crate)`.
+  the public API. They live in `src/kubo/` which is `pub(crate)`; the public
+  surface is `KuboClient`, `KuboDidResolver`, `IpfsDidPublisher`, the pin
+  cleanup helpers and `DEFAULT_KUBO_TIMEOUT`.
+- **One Kubo timeout per endpoint, never per route.** `KuboClient` carries the
+  `kubo_url` and the timeout applied to every request it makes; there are no
+  hardcoded per-endpoint timeouts. `DEFAULT_KUBO_TIMEOUT` (2 minutes) applies
+  only when a caller did not configure one, and the readiness probe loop keeps
+  its own short per-attempt bound (`READINESS_PROBE_TIMEOUT`). `IpfsDidPublisher`
+  builds its client from `DidDocumentPublishOptions::timeout`, so a configured
+  IPFS timeout always wins.
 - `IpfsDidPublisher` lives in `src/ipfs/publish.rs` and is the only DID
   publisher — there is no duplicate in `src/kubo/`.
 - Kubo RPC is the single IPFS backend: publishing, pinning, key management,
