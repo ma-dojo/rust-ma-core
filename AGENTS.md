@@ -67,9 +67,9 @@ src/
 
 | Feature  | Default | Description |
 |----------|---------|-------------|
-| `iroh`   | yes     | iroh QUIC transport backend |
-| `kubo`   | no      | Native Kubo RPC — publish/pin/add (non-wasm only) |
-| `acl`    | no      | AclMap, check_cap, CapabilityEntry, capability constants |
+| `iroh`   | yes     | iroh QUIC transport backend (`dep:iroh`, `dep:tokio`, wasm timers/spawn) |
+| `kubo`   | no      | Native Kubo RPC — publish/pin/add (`dep:reqwest`, `dep:tokio`, `dep:zeroize`) |
+| `acl`    | no      | AclMap, check_cap, CapabilityEntry, capability constants (no deps) |
 | `config` | no      | Config, SecretBundle, MaArgs, BrowserIdentityExport |
 
 `kubo` and the `kubo` sub-module are **always** guarded by
@@ -77,7 +77,16 @@ src/
 
 `acl` and `config` are both wasm-safe (no native-only code inside the feature).
 The `config` CLI/filesystem helpers inside `config/cli.rs` and `config/logging.rs`
-are additionally guarded by `#[cfg(not(target_arch = "wasm32"))]`.
+are additionally guarded by `#[cfg(not(target_arch = "wasm32"))]`, so `clap` and
+`directories` are declared as native-only dependencies.
+
+Each optional dependency is enabled by the feature that uses it — nothing is
+decoratively pulled in. `[lints.cargo] unused_dependencies = "deny"` makes a
+dependency that no enabled feature or target uses a build error, so
+`make test` and CI catch manifest rot instead of printing a warning. The only
+dependencies ma-core never references in its own code are the wasm
+`getrandom` feature shims (documented in `Cargo.toml`), which exist to turn on
+`js`/`wasm_js` in the transitive `getrandom` versions.
 
 ---
 
@@ -118,14 +127,18 @@ are additionally guarded by `#[cfg(not(target_arch = "wasm32"))]`.
 
 ```sh
 make build    # cargo build --all-features
-make check    # cargo check --all-features + --no-default-features + default
-make test     # fmt-check + clippy (pedantic, -D warnings) + test + doc
+make check    # --all-features + --no-default-features + wasm32 + default
+make test     # toolchain + fmt-check + audit + test + clippy + no-default + wasm + doc
 make doc      # cargo doc --all-features --no-deps
 make fmt      # cargo fmt
 make lint     # clippy + mdl
 ```
 
-`make test` runs clippy with `--all-targets --all-features -- -W clippy::pedantic -D warnings`.
+`make test` mirrors `.github/workflows/ci.yaml` and runs clippy with
+`--all-targets --all-features -- -W clippy::pedantic -D warnings`. It refreshes
+the local `stable` toolchain first, because CI always installs the latest stable
+and an older local toolchain silently misses newly added clippy lints (Rust
+1.101 added `clippy::try_from_instead_of_from_str`).
 
 Wasm profile check:
 
