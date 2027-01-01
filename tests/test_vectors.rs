@@ -1,4 +1,4 @@
-//! Conformance vectors from `test-vectors-v1.md` (ma-spec 1.1).
+//! Conformance vectors from `did-ma-test-vectors-v1.1.md` (ma-spec 1.1).
 //!
 //! ML-DSA-65 signing is randomised, so these tests verify the pinned
 //! signatures and digests rather than regenerating them.
