@@ -126,7 +126,7 @@ impl Headers {
         }
 
         Did::validate(&self.from)?;
-        let recipient_is_empty = self.to.trim().is_empty();
+        let recipient_is_empty = self.to.is_empty();
 
         if self.message_type == crate::service::MESSAGE_TYPE_BROADCAST {
             if !recipient_is_empty {
@@ -433,7 +433,10 @@ impl Message {
     }
 
     fn from_headers(headers: Headers) -> Result<Self> {
-        headers.validate()?;
+        headers.validate_structure()?;
+        if headers.message_type == crate::service::MESSAGE_TYPE_BROADCAST {
+            return Err(MaError::BroadcastMustNotBeEncrypted);
+        }
         Ok(Self {
             id: headers.id,
             protocol: headers.protocol,
@@ -559,7 +562,7 @@ impl ReplayGuard {
     }
 
     fn prune_expired(&mut self, now: u64) {
-        self.seen.retain(|_, retain_until| *retain_until > now);
+        self.seen.retain(|_, retain_until| *retain_until >= now);
     }
 }
 
@@ -1147,6 +1150,72 @@ mod tests {
     }
 
     #[test]
+    fn expired_envelope_opens_without_clock_check() {
+        let (sender_signing, _, sender_document, _, recipient_encryption, recipient_document) =
+            fixture_documents();
+        let mut message = Message::new(
+            sender_document.id.clone(),
+            inbox_url(&recipient_document),
+            "application/vnd.ma.message",
+            "text/plain",
+            b"look",
+            &sender_signing,
+        )
+        .expect("message creation");
+        message.exp = 1;
+        message
+            .sign(&sender_signing)
+            .expect("re-sign with expired exp");
+
+        let recipient_public_key = recipient_document
+            .key_agreement_public_key_bytes()
+            .expect("recipient key agreement key");
+        let (ml_kem_ciphertext, shared_secret) =
+            EncryptionKey::encapsulate_to(&recipient_public_key).expect("encapsulate");
+        let encrypted_headers = encrypt(
+            &message.headers_cbor().expect("headers cbor"),
+            derive_symmetric_key(&shared_secret, constants::BLAKE3_HEADERS_LABEL),
+        )
+        .expect("encrypt headers");
+        let encrypted_content = encrypt(
+            &message.content,
+            derive_symmetric_key(&shared_secret, constants::blake3_content_label()),
+        )
+        .expect("encrypt content");
+        let envelope = Envelope {
+            ml_kem_ciphertext,
+            encrypted_content,
+            encrypted_headers,
+        };
+
+        let opened = envelope
+            .open(&recipient_encryption, &sender_document)
+            .expect("envelope decryption is independent of the clock");
+        assert_eq!(opened.exp, 1);
+
+        let mut replay_guard = ReplayGuard::default();
+        assert!(matches!(
+            envelope.open_with_replay_guard(
+                &recipient_encryption,
+                &sender_document,
+                &mut replay_guard,
+            ),
+            Err(MaError::MessageTooOld)
+        ));
+    }
+
+    #[test]
+    fn replay_guard_keeps_id_through_last_valid_second() {
+        let mut guard = ReplayGuard::new(1);
+        let now = 1_000;
+        guard.seen.insert("message-id".to_string(), now);
+        guard.prune_expired(now);
+        assert!(guard.seen.contains_key("message-id"));
+        guard.prune_expired(now + 1);
+        assert!(!guard.seen.contains_key("message-id"));
+    }
+
+    #[test]
     fn replay_guard_retains_ids_until_expiry() {
         let (sender_signing, _, sender_document, _, _, recipient_document) = fixture_documents();
         let now_secs = now_unix_secs().expect("current timestamp");
@@ -1361,6 +1430,24 @@ mod tests {
         let result = Message::new(
             sender_document.id.clone(),
             inbox_url(&recipient_document),
+            "application/vnd.ma.broadcast",
+            "text/plain",
+            b"hello everyone",
+            &sender_signing,
+        );
+
+        assert!(matches!(
+            result,
+            Err(MaError::BroadcastMustNotHaveRecipient)
+        ));
+    }
+
+    #[test]
+    fn broadcast_rejects_whitespace_recipient() {
+        let (sender_signing, _, sender_document, _, _, _) = fixture_documents();
+        let result = Message::new(
+            sender_document.id.clone(),
+            " ",
             "application/vnd.ma.broadcast",
             "text/plain",
             b"hello everyone",
