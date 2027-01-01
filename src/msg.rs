@@ -19,6 +19,9 @@ use crate::{
 
 pub const MESSAGE_PREFIX: &str = "/ma/";
 
+/// Domain label prepended to the canonical unsigned `Headers` before signing.
+pub const MESSAGE_SIGNING_DOMAIN: &[u8] = b"ma:msg";
+
 pub const DEFAULT_REPLAY_WINDOW_SECS: u64 = 120;
 pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 30;
 pub const DEFAULT_MESSAGE_TTL_SECS: u64 = 3600;
@@ -347,8 +350,18 @@ impl Message {
         headers
     }
 
+    /// The exact bytes the message signature is computed over: ASCII `ma:msg`
+    /// followed by the canonical unsigned `Headers`.
+    pub fn signing_input(&self) -> Result<Vec<u8>> {
+        let headers = self.unsigned_headers_cbor()?;
+        let mut input = Vec::with_capacity(MESSAGE_SIGNING_DOMAIN.len() + headers.len());
+        input.extend_from_slice(MESSAGE_SIGNING_DOMAIN);
+        input.extend_from_slice(&headers);
+        Ok(input)
+    }
+
     pub fn sign(&mut self, signing_key: &SigningKey) -> Result<()> {
-        let bytes = self.unsigned_headers_cbor()?;
+        let bytes = self.signing_input()?;
         self.signature = signing_key.sign(&bytes);
         Ok(())
     }
@@ -368,7 +381,7 @@ impl Message {
         }
 
         self.headers().validate_structure()?;
-        let bytes = self.unsigned_headers_cbor()?;
+        let bytes = self.signing_input()?;
         let signature = MlDsaSignature::<MlDsa65>::try_from(self.signature.as_slice())
             .map_err(|_| MaError::InvalidMessageSignature)?;
         sender_document

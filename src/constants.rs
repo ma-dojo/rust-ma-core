@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 
 pub const NAME: &str = "ma";
 pub const PROPER_NAME: &str = "間";
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "1.1.0";
 
 #[must_use]
 pub fn rendezvous() -> String {

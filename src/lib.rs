@@ -112,7 +112,7 @@ pub use cose::{
 pub use did::{Did, DID_PREFIX};
 pub use doc::{
     now_iso_utc, Document, MaExtension, Proof, VerificationMethod, DEFAULT_DID_CONTEXT,
-    DEFAULT_PROOF_PURPOSE, DEFAULT_PROOF_TYPE,
+    DEFAULT_PROOF_PURPOSE, DEFAULT_PROOF_TYPE, DOCUMENT_SIGNING_DOMAIN,
 };
 pub use error::{Error, MaError, Result};
 pub use identity::{
@@ -128,7 +128,7 @@ pub use key::{
 pub use msg::{
     decode_content, encode_content, Envelope, Headers, Message, ReplayGuard,
     DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_MAX_MESSAGE_TTL_SECS, DEFAULT_MESSAGE_TTL_SECS,
-    DEFAULT_REPLAY_WINDOW_SECS, MESSAGE_PREFIX,
+    DEFAULT_REPLAY_WINDOW_SECS, MESSAGE_PREFIX, MESSAGE_SIGNING_DOMAIN,
 };
 pub use multiformat::{
     CODEC_CBOR, CODEC_DAG_CBOR, CODEC_DAG_JSON, CODEC_IDENTITY, CODEC_JSON, CODEC_RAW,

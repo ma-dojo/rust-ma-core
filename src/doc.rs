@@ -18,6 +18,9 @@ pub const DEFAULT_DID_CONTEXT: &[&str] = &["https://www.w3.org/ns/did/v1.1"];
 pub const DEFAULT_PROOF_TYPE: &str = "MaMLDSASignature2026";
 pub const DEFAULT_PROOF_PURPOSE: &str = "assertionMethod";
 
+/// Domain label prepended to the dag-cbor payload before signing.
+pub const DOCUMENT_SIGNING_DOMAIN: &[u8] = b"ma:doc";
+
 /// Returns the current UTC time as an RFC 3339 string with whole-second precision.
 pub fn now_iso_utc() -> String {
     let unix_seconds = SystemTime::now()
@@ -223,8 +226,8 @@ fn is_valid_rfc3339_utc(value: &str) -> bool {
 /// A `did:ma:` DID document.
 ///
 /// Contains verification methods, proof, and optional extension data.
-/// Documents are signed with ML-DSA-65 over a BLAKE3 hash of the dag-cbor-serialized
-/// payload (all fields except `proof`).
+/// Documents are signed with ML-DSA-65 over the ASCII domain label `ma:doc`
+/// followed by the dag-cbor-serialized payload (all fields except `proof`).
 ///
 /// # Examples
 ///
@@ -468,8 +471,22 @@ impl Document {
         self.payload_document().encode()
     }
 
+    /// BLAKE3-256 digest of the dag-cbor payload.
+    ///
+    /// Not part of the proof — the proof signs [`Document::signing_input`] —
+    /// but useful as an encoding check for the payload bytes.
     pub fn payload_hash(&self) -> Result<[u8; 32]> {
         Ok(blake3::hash(&self.payload_bytes()?).into())
+    }
+
+    /// The exact bytes the document proof signs: ASCII `ma:doc` followed by
+    /// the dag-cbor payload (the document with an empty proof).
+    pub fn signing_input(&self) -> Result<Vec<u8>> {
+        let payload = self.payload_bytes()?;
+        let mut input = Vec::with_capacity(DOCUMENT_SIGNING_DOMAIN.len() + payload.len());
+        input.extend_from_slice(DOCUMENT_SIGNING_DOMAIN);
+        input.extend_from_slice(&payload);
+        Ok(input)
     }
 
     pub fn sign(
@@ -481,7 +498,7 @@ impl Document {
             return Err(MaError::InvalidPublicKeyMultibase);
         }
 
-        let signature = signing_key.sign(&self.payload_hash()?);
+        let signature = signing_key.sign(&self.signing_input()?);
         let proof_value = multibase_encode(&signature);
         self.proof = Proof::new(proof_value, verification_method.id.clone());
         Ok(())
@@ -514,7 +531,7 @@ impl Document {
         }
         let public_key = self.verifying_key_for_method(&self.proof.verification_method)?;
         public_key
-            .verify(&self.payload_hash()?, &signature)
+            .verify(&self.signing_input()?, &signature)
             .map_err(|_| MaError::InvalidDocumentSignature)
     }
 
