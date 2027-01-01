@@ -51,10 +51,7 @@ pub struct IpfsStoreRequest {
 }
 
 fn encode_cbor<T: Serialize>(payload: &T) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    ciborium::ser::into_writer(payload, &mut buf)
-        .map_err(|e| anyhow!("failed to encode CBOR payload: {}", e))?;
-    Ok(buf)
+    crate::msg::to_cbor(payload).map_err(|e| anyhow!("failed to encode CBOR payload: {e}"))
 }
 
 fn sanitize_key_part(part: &str) -> String {

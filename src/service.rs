@@ -46,7 +46,6 @@ pub const MESSAGE_TYPE_IDENTITY_PUBLISH_REQUEST: &str =
 /// Generic IPFS content-store request — fire-and-forget. Requires the
 /// `ipfs` ACL capability (see `ma_core::acl::CAP_IPFS`).
 pub const MESSAGE_TYPE_IPFS_REQUEST: &str = "application/vnd.ma.ipfs.request";
-pub const MESSAGE_TYPE_DOC: &str = "application/vnd.ma.doc";
 
 // ─── CRUD message types (/ma/crud/0.0.1) ────────────────────────────────────
 //

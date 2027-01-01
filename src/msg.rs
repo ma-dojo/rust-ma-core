@@ -22,6 +22,7 @@ pub const MESSAGE_PREFIX: &str = "/ma/";
 pub const DEFAULT_REPLAY_WINDOW_SECS: u64 = 120;
 pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 30;
 pub const DEFAULT_MESSAGE_TTL_SECS: u64 = 3600;
+pub const DEFAULT_MAX_MESSAGE_TTL_SECS: u64 = 86_400;
 
 /// Serialise a 32-byte field as a CBOR byte string (major type 2) rather than
 /// an array of unsigned integers — see `ma-messaging-format-v1.md` §6.
@@ -97,7 +98,20 @@ pub struct Headers {
 }
 
 impl Headers {
+    /// Validate structure and freshness.
+    ///
+    /// Used before sending and by the replay guard at ingress.
     pub fn validate(&self) -> Result<()> {
+        self.validate_structure()?;
+        validate_message_freshness(self.created_at, self.exp)
+    }
+
+    /// Validate everything except the clock-dependent freshness rules.
+    ///
+    /// [`Message::verify_with_document`] uses this, so a signature remains
+    /// verifiable regardless of when it is checked; freshness and replay are
+    /// separate receiver checks (`ma-messaging-format-v1.md` §5).
+    pub fn validate_structure(&self) -> Result<()> {
         validate_message_id(&self.id)?;
         validate_protocol(&self.protocol)?;
         if let Some(reply_to) = &self.reply_to {
@@ -121,7 +135,6 @@ impl Headers {
             }
             Did::validate_url(&self.to).map_err(|_| MaError::InvalidRecipient)?;
         }
-        validate_message_freshness(self.created_at, self.exp)?;
 
         Ok(())
     }
@@ -294,10 +307,7 @@ impl Message {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        ciborium::ser::into_writer(self, &mut out)
-            .map_err(|error| MaError::CborEncode(error.to_string()))?;
-        Ok(out)
+        to_cbor(self)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -357,7 +367,7 @@ impl Message {
             return Err(MaError::InvalidRecipient);
         }
 
-        self.headers().validate()?;
+        self.headers().validate_structure()?;
         let bytes = self.unsigned_headers_cbor()?;
         let signature = MlDsaSignature::<MlDsa65>::try_from(self.signature.as_slice())
             .map_err(|_| MaError::InvalidMessageSignature)?;
@@ -391,11 +401,14 @@ impl Message {
         })
     }
 
-    fn headers_cbor(&self) -> Result<Vec<u8>> {
+    /// Deterministic CBOR encoding of the signed `Headers`.
+    pub fn headers_cbor(&self) -> Result<Vec<u8>> {
         to_cbor(&self.headers())
     }
 
-    fn unsigned_headers_cbor(&self) -> Result<Vec<u8>> {
+    /// Deterministic CBOR encoding of the unsigned `Headers` — the exact bytes
+    /// the signature is computed over.
+    pub fn unsigned_headers_cbor(&self) -> Result<Vec<u8>> {
         to_cbor(&self.unsigned_headers())
     }
 
@@ -424,31 +437,78 @@ impl Message {
     }
 }
 
-fn to_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+/// Encode `value` as deterministic CBOR (RFC 8949 §4.2.1): map keys sorted
+/// bytewise by their deterministic encodings, smallest integer forms.
+///
+/// This is the encoding the message signature is computed over
+/// (`ma-messaging-format-v1.md` §3.1 and §6).
+pub(crate) fn to_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    ciborium::ser::into_writer(value, &mut raw)
+        .map_err(|error| MaError::CborEncode(error.to_string()))?;
+    let value: ciborium::Value = ciborium::de::from_reader(raw.as_slice())
+        .map_err(|error| MaError::CborDecode(error.to_string()))?;
+    let value = canonicalize_value(value)?;
     let mut out = Vec::new();
-    ciborium::ser::into_writer(value, &mut out)
+    ciborium::ser::into_writer(&value, &mut out)
         .map_err(|error| MaError::CborEncode(error.to_string()))?;
     Ok(out)
 }
 
-/// Sliding-window replay guard for message deduplication.
+fn canonicalize_value(value: ciborium::Value) -> Result<ciborium::Value> {
+    Ok(match value {
+        ciborium::Value::Array(items) => ciborium::Value::Array(
+            items
+                .into_iter()
+                .map(canonicalize_value)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        ciborium::Value::Map(entries) => {
+            let mut keyed = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
+                let key = canonicalize_value(key)?;
+                let value = canonicalize_value(value)?;
+                let mut encoded_key = Vec::new();
+                ciborium::ser::into_writer(&key, &mut encoded_key)
+                    .map_err(|error| MaError::CborEncode(error.to_string()))?;
+                keyed.push((encoded_key, key, value));
+            }
+            keyed.sort_by(|left, right| left.0.cmp(&right.0));
+            ciborium::Value::Map(
+                keyed
+                    .into_iter()
+                    .map(|(_, key, value)| (key, value))
+                    .collect(),
+            )
+        }
+        ciborium::Value::Tag(tag, inner) => {
+            ciborium::Value::Tag(tag, Box::new(canonicalize_value(*inner)?))
+        }
+        other => other,
+    })
+}
+
+/// Replay guard for message deduplication.
 ///
-/// Tracks seen message IDs within a configurable time window and rejects
-/// duplicates. Use with [`Envelope::open_with_replay_guard`] for
-/// transport-level replay protection.
+/// Remembers each accepted message ID until the message itself would be
+/// rejected as expired, and never for less than the retention window. Use
+/// with [`Envelope::open_with_replay_guard`] for transport-level replay
+/// protection.
 ///
 /// # Examples
 ///
 /// ```
 /// use ma_core::ReplayGuard;
 ///
-/// let mut guard = ReplayGuard::new(120); // 2-minute window
+/// let mut guard = ReplayGuard::new(120); // 2-minute minimum retention
 /// // or use the default (120 seconds):
 /// let mut guard = ReplayGuard::default();
 /// ```
 #[derive(Debug, Clone)]
 pub struct ReplayGuard {
+    /// Message ID → unix second at which the ID may be forgotten.
     seen: HashMap<String, u64>,
+    /// Minimum retention window for IDs of messages that expire sooner.
     window_secs: u64,
 }
 
@@ -469,19 +529,24 @@ impl ReplayGuard {
 
     pub fn check_and_insert(&mut self, headers: &Headers) -> Result<()> {
         headers.validate()?;
-        self.prune_old()?;
+        let now = now_unix_secs()?;
+        self.prune_expired(now);
         if self.seen.contains_key(&headers.id) {
             return Err(MaError::ReplayDetected);
         }
-        self.seen.insert(headers.id.clone(), now_unix_secs()?);
+        // Retain the id at least until the message itself would be rejected
+        // as expired, never for less than the retention window
+        // (`ma-messaging-format-v1.md` §5).
+        let retain_until = headers
+            .exp
+            .saturating_add(DEFAULT_MAX_CLOCK_SKEW_SECS)
+            .max(now.saturating_add(self.window_secs));
+        self.seen.insert(headers.id.clone(), retain_until);
         Ok(())
     }
 
-    fn prune_old(&mut self) -> Result<()> {
-        let now = now_unix_secs()?;
-        self.seen
-            .retain(|_, seen_at| now.saturating_sub(*seen_at) <= self.window_secs);
-        Ok(())
+    fn prune_expired(&mut self, now: u64) {
+        self.seen.retain(|_, retain_until| *retain_until > now);
     }
 }
 
@@ -554,10 +619,7 @@ impl Envelope {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        ciborium::ser::into_writer(self, &mut out)
-            .map_err(|error| MaError::CborEncode(error.to_string()))?;
-        Ok(out)
+        to_cbor(self)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -672,7 +734,11 @@ fn validate_message_freshness(created_at: u64, exp: u64) -> Result<()> {
     }
 
     if exp == 0 {
-        return Ok(()); // 0 = never expires
+        return Err(MaError::MissingExpiry);
+    }
+
+    if exp > now + DEFAULT_MAX_MESSAGE_TTL_SECS + DEFAULT_MAX_CLOCK_SKEW_SECS {
+        return Err(MaError::MessageExpiryTooFar);
     }
 
     if now > exp + DEFAULT_MAX_CLOCK_SKEW_SECS {
@@ -951,8 +1017,13 @@ mod tests {
         message
             .sign(&sender_signing)
             .expect("re-sign with past timestamps");
-        let result = message.verify_with_document(&sender_document);
-        assert!(matches!(result, Err(MaError::MessageTooOld)));
+        message
+            .verify_with_document(&sender_document)
+            .expect("signature verification is independent of the clock");
+        assert!(matches!(
+            message.headers().validate(),
+            Err(MaError::MessageTooOld)
+        ));
     }
 
     #[test]
@@ -974,12 +1045,17 @@ mod tests {
             .sign(&sender_signing)
             .expect("re-sign with updated timestamp");
 
-        let result = message.verify_with_document(&sender_document);
-        assert!(matches!(result, Err(MaError::MessageFromFuture)));
+        message
+            .verify_with_document(&sender_document)
+            .expect("signature verification is independent of the clock");
+        assert!(matches!(
+            message.headers().validate(),
+            Err(MaError::MessageFromFuture)
+        ));
     }
 
     #[test]
-    fn exp_zero_disables_expiration() {
+    fn zero_expiry_is_rejected() {
         let (sender_signing, _, sender_document, _, _, recipient_document) = fixture_documents();
         let mut message = Message::new(
             sender_document.id.clone(),
@@ -991,13 +1067,166 @@ mod tests {
         )
         .expect("message creation");
 
-        message.created_at = 0;
-        message.exp = 0; // 0 = never expires
+        message.exp = 0;
         message.sign(&sender_signing).expect("re-sign with exp=0");
+
+        assert!(matches!(
+            message.headers().validate(),
+            Err(MaError::MissingExpiry)
+        ));
+    }
+
+    #[test]
+    fn expiry_beyond_the_cap_is_rejected() {
+        let (sender_signing, _, sender_document, _, _, recipient_document) = fixture_documents();
+        let now_secs = now_unix_secs().expect("current timestamp");
+        let mut message = Message::new(
+            sender_document.id.clone(),
+            inbox_url(&recipient_document),
+            "application/vnd.ma.message",
+            "text/plain",
+            b"look",
+            &sender_signing,
+        )
+        .expect("message creation");
+
+        message.exp = now_secs + DEFAULT_MAX_MESSAGE_TTL_SECS + 600;
+        message
+            .sign(&sender_signing)
+            .expect("re-sign with long expiry");
+
+        assert!(matches!(
+            message.headers().validate(),
+            Err(MaError::MessageExpiryTooFar)
+        ));
+    }
+
+    #[test]
+    fn signature_verification_ignores_the_clock() {
+        let (sender_signing, _, sender_document, _, _, recipient_document) = fixture_documents();
+        let mut message = Message::new(
+            sender_document.id.clone(),
+            inbox_url(&recipient_document),
+            "application/vnd.ma.message",
+            "text/plain",
+            b"look",
+            &sender_signing,
+        )
+        .expect("message creation");
+
+        // A message that is long expired still has a verifiable signature.
+        message.exp = 1;
+        message
+            .sign(&sender_signing)
+            .expect("re-sign with old expiry");
 
         message
             .verify_with_document(&sender_document)
-            .expect("exp=0 should bypass expiration check");
+            .expect("signature verification is independent of the clock");
+        assert!(matches!(
+            message.headers().validate(),
+            Err(MaError::MessageTooOld)
+        ));
+    }
+
+    #[test]
+    fn replay_guard_retains_ids_until_expiry() {
+        let (sender_signing, _, sender_document, _, _, recipient_document) = fixture_documents();
+        let now_secs = now_unix_secs().expect("current timestamp");
+        let message = Message::new(
+            sender_document.id.clone(),
+            inbox_url(&recipient_document),
+            "application/vnd.ma.message",
+            "text/plain",
+            b"look",
+            &sender_signing,
+        )
+        .expect("message creation");
+
+        let mut guard = ReplayGuard::new(2);
+        guard
+            .check_and_insert(&message.headers())
+            .expect("first delivery accepted");
+        let retain_until = guard.seen.get(&message.id).copied().expect("id retained");
+        assert!(
+            retain_until >= message.exp + DEFAULT_MAX_CLOCK_SKEW_SECS,
+            "id must be retained until the message expires"
+        );
+        assert!(retain_until > now_secs + 2);
+        assert!(matches!(
+            guard.check_and_insert(&message.headers()),
+            Err(MaError::ReplayDetected)
+        ));
+    }
+
+    #[test]
+    fn headers_are_encoded_in_deterministic_cbor() {
+        let (sender_signing, _, sender_document, _, _, recipient_document) = fixture_documents();
+        let message = Message::new(
+            sender_document.id.clone(),
+            inbox_url(&recipient_document),
+            "application/vnd.ma.message",
+            "text/plain",
+            b"secret",
+            &sender_signing,
+        )
+        .expect("message");
+
+        let value: ciborium::Value =
+            ciborium::de::from_reader(message.headers_cbor().expect("headers").as_slice())
+                .expect("decode");
+        let ciborium::Value::Map(entries) = value else {
+            panic!("headers must encode as a CBOR map");
+        };
+        let mut encoded_keys: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|(key, _)| {
+                let mut bytes = Vec::new();
+                ciborium::ser::into_writer(key, &mut bytes).expect("encode key");
+                bytes
+            })
+            .collect();
+        let sorted = {
+            let mut clone = encoded_keys.clone();
+            clone.sort();
+            clone
+        };
+        assert_eq!(encoded_keys, sorted, "map keys must be sorted bytewise");
+        encoded_keys.dedup();
+        assert_eq!(encoded_keys.len(), entries.len());
+    }
+
+    #[test]
+    fn reordered_wire_map_still_verifies() {
+        let (sender_signing, _, sender_document, _, _, recipient_document) = fixture_documents();
+        let message = Message::new(
+            sender_document.id.clone(),
+            inbox_url(&recipient_document),
+            "application/vnd.ma.message",
+            "text/plain",
+            b"secret",
+            &sender_signing,
+        )
+        .expect("message");
+
+        // Simulate a hop that decodes and re-encodes the CBOR map in a different
+        // key order: the signature must still verify, because it is computed
+        // over the deterministic encoding of the fields.
+        let value: ciborium::Value =
+            ciborium::de::from_reader(message.encode().expect("encode").as_slice())
+                .expect("decode");
+        let ciborium::Value::Map(mut entries) = value else {
+            panic!("message must encode as a CBOR map");
+        };
+        entries.reverse();
+        let mut shuffled = Vec::new();
+        ciborium::ser::into_writer(&ciborium::Value::Map(entries), &mut shuffled)
+            .expect("encode shuffled");
+
+        let decoded = Message::decode(&shuffled).expect("decode shuffled");
+        decoded
+            .verify_with_document(&sender_document)
+            .expect("signature verifies regardless of wire key order");
     }
 
     #[test]
@@ -1022,8 +1251,13 @@ mod tests {
             .sign(&sender_signing)
             .expect("re-sign with expired exp");
 
-        let result = message.verify_with_document(&sender_document);
-        assert!(matches!(result, Err(MaError::MessageTooOld)));
+        message
+            .verify_with_document(&sender_document)
+            .expect("signature verification is independent of the clock");
+        assert!(matches!(
+            message.headers().validate(),
+            Err(MaError::MessageTooOld)
+        ));
     }
 
     #[test]

@@ -50,6 +50,10 @@ pub enum MaError {
     MessageTooOld,
     #[error("message timestamp is too far in the future")]
     MessageFromFuture,
+    #[error("message expiry is missing or zero")]
+    MissingExpiry,
+    #[error("message expiry is too far in the future")]
+    MessageExpiryTooFar,
     #[error("replay detected")]
     ReplayDetected,
     #[error("broadcast messages must not have a recipient")]
