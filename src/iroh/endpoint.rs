@@ -797,12 +797,18 @@ impl MaEndpoint for IrohEndpoint {
                 .inboxes
                 .get(&normalized)
                 .ok_or_else(|| Error::NoInboxTransport(format!("no local inbox for {protocol}")))?;
+            // Skipping the envelope is only permitted when the recipient's
+            // base DID equals our own base DID
+            // (ma-messaging-format-v1.md §4.2.1). A loopback delivery to any
+            // other identity stays encrypted.
+            let own_did = self.inbound_security.recipient_key.did.id();
+            let local = same_base_did(did, &own_did)?;
             return Ok(Outbox::from_transport(
                 LoopbackWire {
                     inbox: inbox.clone(),
                 },
                 doc.clone(),
-                true,
+                local,
                 did.to_string(),
                 protocol.to_string(),
             ));

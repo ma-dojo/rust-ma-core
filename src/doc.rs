@@ -247,8 +247,9 @@ fn is_valid_rfc3339_utc(value: &str) -> bool {
 ///
 /// # Extension namespace
 ///
-/// The `ma` field is an opaque IPLD value for application-defined
-/// extension data. did-ma does not interpret or validate its contents.
+/// The `ma` field is an opaque IPLD **map** for application-defined
+/// extension data. did-ma does not interpret its contents, but the container
+/// must be a dag-cbor map: [`Document::validate`] rejects any other value.
 /// Using [`Ipld`] gives native support for CID links and canonical DAG-CBOR
 /// round-tripping.
 ///
@@ -310,6 +311,9 @@ impl Document {
     }
 
     /// Set the opaque `ma` extension namespace from a raw [`Ipld`] value.
+    ///
+    /// A non-map value is stored as given but rejected by
+    /// [`Document::validate`] (field extensions spec §1).
     ///
     /// For the ergonomic, structured way to populate this field, prefer
     /// [`Document::set_ma_extension`] with a [`MaExtension`] builder.
@@ -541,6 +545,12 @@ impl Document {
             return Err(MaError::InvalidUpdatedAt(self.updated_at.clone()));
         }
 
+        if let Some(ma) = &self.ma {
+            if !matches!(ma, Ipld::Map(_)) {
+                return Err(MaError::InvalidMaExtension);
+            }
+        }
+
         for method in &self.verification_method {
             method.validate()?;
         }
@@ -737,6 +747,17 @@ mod tests {
         document
             .validate()
             .expect("validate should accept any ma value");
+    }
+
+    #[test]
+    fn document_validation_rejects_non_map_ma() {
+        let identity = crate::generate_identity_from_secret([31u8; 32]).expect("identity");
+        let mut document = identity.document;
+        document.set_ma(Ipld::String("not a map".to_string()));
+        assert!(matches!(
+            document.validate(),
+            Err(MaError::InvalidMaExtension)
+        ));
     }
 
     #[test]

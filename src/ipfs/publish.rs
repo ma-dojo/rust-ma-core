@@ -32,10 +32,12 @@ use crate::service::{MESSAGE_TYPE_IDENTITY_PUBLISH_REQUEST, MESSAGE_TYPE_IPFS_RE
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IdentityPublishRequest {
     /// dag-cbor encoded signed [`Document`].
+    #[serde(with = "serde_bytes")]
     pub document: Vec<u8>,
     /// Raw 32-byte IPNS signing key (Ed25519 seed). IPNS remains classical
     /// Ed25519; the DID document itself is signed with ML-DSA-65 at the app
     /// layer. Must be zeroized by receiver.
+    #[serde(with = "serde_bytes")]
     pub ipns_secret_key: Vec<u8>,
 }
 
@@ -43,6 +45,7 @@ pub struct IdentityPublishRequest {
 /// `/ma/ipfs/0.0.1`. Receiver replies with the resulting CID.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IpfsStoreRequest {
+    #[serde(with = "serde_bytes")]
     pub content: Vec<u8>,
     pub content_type: String,
 }

@@ -64,6 +64,8 @@ pub enum MaError {
     EmptyContext,
     #[error("invalid DID document context")]
     InvalidContext,
+    #[error("ma extension must be a dag-cbor map")]
+    InvalidMaExtension,
     #[error("controller missing")]
     EmptyController,
     #[error("verification method missing type")]

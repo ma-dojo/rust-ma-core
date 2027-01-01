@@ -136,9 +136,10 @@ pub use multiformat::{
 
 #[cfg(feature = "acl")]
 pub use acl::{
-    check_cap, is_principal_key, is_valid_acl_key, normalize_principal, validate_acl_map, AclMap,
-    CapabilityEntry, CAP_ACL, CAP_CREATE, CAP_CRUD, CAP_DELETE, CAP_IDENTITY_PUBLISH, CAP_INBOX,
-    CAP_IPFS, CAP_READ, CAP_UPDATE, GROUP_PREFIX, LOCAL_ENTITY_WILDCARD,
+    check_cap, check_cap_decision, is_principal_key, is_valid_acl_key, normalize_principal,
+    validate_acl_map, AclMap, CapabilityDecision, CapabilityEntry, CAP_ACL, CAP_CREATE, CAP_CRUD,
+    CAP_DELETE, CAP_IDENTITY_PUBLISH, CAP_INBOX, CAP_IPFS, CAP_READ, CAP_UPDATE, GROUP_PREFIX,
+    LOCAL_ENTITY_WILDCARD,
 };
 
 // ─── Re-export service constants ────────────────────────────────────────────

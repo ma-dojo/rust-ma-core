@@ -214,10 +214,12 @@ impl<'de> Deserialize<'de> for CapabilityEntry {
 /// - `"*"` — wildcard
 /// - `"did:ma:<identity>"` — bare DID, no fragment
 /// - `"#<local>"` — local entity identifier
-/// - `"+<handle>.<path>"` — named group of principals (unlimited depth)
+/// - `"+<name>"` — named group of principals; `<name>` is an opaque key
+///   matched verbatim against the runtime's group registry (a `.` is part of
+///   the name, not a path separator)
 ///
 /// DID-URLs with fragments (`did:ma:foo#bar`) are **not** valid keys;
-/// use [`is_valid_acl_key`] to validate before inserting.
+/// use [`is_principal_key`] to validate before inserting.
 pub type AclMap = HashMap<String, CapabilityEntry>;
 
 // ── check_cap ──────────────────────────────────────────────────────────────────
@@ -229,7 +231,7 @@ pub type AclMap = HashMap<String, CapabilityEntry>;
 /// 3. Fall back to the `"*"` wildcard principal entry.
 /// 4. Explicit deny → `Err`; capability absent → `Err`; no entry → `Err`.
 ///
-/// Group principals (`+<handle>.<path>`) are **not** resolved here;
+/// Group principals (`+<name>`) are **not** resolved here;
 /// they are expanded by the runtime's async `check_full`.
 ///
 /// A `"*"` item inside an `Allow` set grants **all** capabilities.
@@ -270,11 +272,61 @@ pub fn check_cap(acl: &AclMap, caller: &str, cap: &str) -> Result<()> {
     }
 }
 
+/// Outcome of evaluating a caller against an [`AclMap`] for one capability.
+///
+/// Distinguishes "an entry matched the caller and said no" from "no entry
+/// matched the caller at all", so a caller that expands group principals
+/// knows whether it may fall through to the group pass.
+#[cfg(feature = "acl")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityDecision {
+    /// An allow entry matched and grants the capability.
+    Allowed,
+    /// An entry matched the caller (direct, local-actor wildcard `"#"`, or
+    /// global wildcard `"*"`) but does not grant the capability. Terminal:
+    /// group principals MUST NOT be consulted.
+    Denied,
+    /// No entry matched the caller. Group principals may still match.
+    NoMatch,
+}
+
+#[cfg(feature = "acl")]
+fn decision_for_entry(entry: &CapabilityEntry, cap: &str) -> CapabilityDecision {
+    match entry {
+        CapabilityEntry::Allow(caps) if caps.contains(cap) || caps.contains("*") => {
+            CapabilityDecision::Allowed
+        }
+        CapabilityEntry::Deny | CapabilityEntry::Allow(_) => CapabilityDecision::Denied,
+    }
+}
+
+/// Like [`check_cap`], but reports *why* a check failed so that an
+/// implementation expanding group principals can follow
+/// `core/ma-acl-v1.md` §7 exactly.
+#[cfg(feature = "acl")]
+#[must_use]
+pub fn check_cap_decision(acl: &AclMap, caller: &str, cap: &str) -> CapabilityDecision {
+    let normalized = normalize_principal(caller);
+
+    if let Some(direct) = acl.get(normalized) {
+        return decision_for_entry(direct, cap);
+    }
+    if normalized.starts_with('#') {
+        if let Some(local_wild) = acl.get(LOCAL_ENTITY_WILDCARD) {
+            return decision_for_entry(local_wild, cap);
+        }
+    }
+    match acl.get("*") {
+        None => CapabilityDecision::NoMatch,
+        Some(entry) => decision_for_entry(entry, cap),
+    }
+}
+
 /// Return `true` if `key` is a valid [`AclMap`] key.
 ///
-/// Valid keys: `"*"`, `"did:ma:<id>"`, `"#<local>"`, `"+<handle>.<path>"`
-/// (where `<path>` is dot-separated with unlimited depth),
-/// and arbitrary capability/verb name strings (non-empty).
+/// Accepts any non-empty key. Principal keys (`"*"`, `"did:ma:<id>"`,
+/// `"#<local>"`, `"+<name>"`) are validated strictly by
+/// [`is_principal_key`] / [`validate_acl_map`].
 pub fn is_valid_acl_key(key: &str) -> bool {
     !key.is_empty()
 }
@@ -286,7 +338,7 @@ pub fn is_valid_acl_key(key: &str) -> bool {
 /// - `"did:ma:<id>"` — bare DID (no fragment)
 /// - `"#"` — local-entity wildcard (any entity on this runtime)
 /// - `"#<name>"` — specific local entity by fragment name
-/// - `"+<handle>.<path>"` — group principal
+/// - `"+<name>"` — group principal
 pub fn is_principal_key(key: &str) -> bool {
     key == "*"
         || (key.starts_with("did:") && !key.contains('#'))
@@ -296,30 +348,26 @@ pub fn is_principal_key(key: &str) -> bool {
 
 /// Return `true` if `key` is a valid group principal.
 ///
-/// Form: `+<handle>.<path>` where `<handle>` is non-empty and `<path>` is a
-/// non-empty dot-separated string of arbitrary depth
-/// (e.g. `+alice.admins`, `+alice.project4.admins`).
+/// Form: `+<name>` where `<name>` is a non-empty opaque key looked up verbatim
+/// in the runtime's group registry (`manifest.grp`). A `.` inside `<name>` is
+/// part of the name, not a path separator, and `#` is not permitted.
 fn is_valid_group_key(key: &str) -> bool {
-    if let Some(rest) = key.strip_prefix(GROUP_PREFIX) {
-        if let Some(dot) = rest.find('.') {
-            let handle = &rest[..dot];
-            let path = &rest[dot + 1..];
-            return !handle.is_empty() && !path.is_empty();
-        }
-    }
-    false
+    key.strip_prefix(GROUP_PREFIX)
+        .is_some_and(|name| !name.is_empty() && !name.contains('#'))
 }
 
 /// Validate all keys in an [`AclMap`], returning a descriptive error for the
-/// first invalid key found.
+/// first key that is not a valid principal.
 ///
 /// Call this immediately after loading an ACL from YAML or any external source.
+/// A malformed key can never match a caller, so leaving it in place turns an
+/// authoring mistake into a silent deny.
 #[cfg(feature = "acl")]
 pub fn validate_acl_map(acl: &AclMap) -> Result<()> {
     for key in acl.keys() {
-        if !is_valid_acl_key(key) {
+        if !is_principal_key(key) {
             return Err(Error::Acl(format!(
-                "invalid ACL key {key:?}: key must be non-empty"
+                "invalid ACL principal key {key:?}: expected \"*\", a bare did:ma DID, \"#\"/\"#<name>\", or \"+<name>\""
             )));
         }
     }
@@ -604,6 +652,64 @@ mod tests {
         assert_eq!(
             acl.get("*"),
             Some(&CapabilityEntry::from_caps(["rpc", "create"]))
+        );
+    }
+
+    #[test]
+    fn group_principal_is_a_flat_opaque_name() {
+        // Flat and dotted names are both single opaque keys; the runtime looks
+        // the whole name up verbatim (core/ma-acl-v1.md §3).
+        assert!(is_principal_key("+friends"));
+        assert!(is_principal_key("+owners"));
+        assert!(is_principal_key("+carlotta.friends"));
+        assert!(is_principal_key("+alice.project4.admins"));
+        assert!(!is_principal_key("+"));
+        assert!(!is_principal_key("+a#b"));
+        assert!(!is_principal_key(""));
+        assert!(!is_principal_key("did:ma:foo#bar"));
+    }
+
+    #[cfg(feature = "acl")]
+    #[test]
+    fn validate_acl_map_rejects_non_principal_keys() {
+        let mut acl = AclMap::new();
+        acl.insert("did:ma:alice".to_string(), allow(&[CAP_INBOX]));
+        acl.insert("+friends".to_string(), allow(&[CAP_IPFS]));
+        acl.insert("#root".to_string(), allow(&["*"]));
+        acl.insert("*".to_string(), CapabilityEntry::Deny);
+        validate_acl_map(&acl).expect("valid principals");
+
+        acl.insert("did:ma:foo#bar".to_string(), allow(&[CAP_INBOX]));
+        assert!(validate_acl_map(&acl).is_err());
+    }
+
+    #[cfg(feature = "acl")]
+    #[test]
+    fn check_cap_decision_separates_denied_from_no_match() {
+        let mut acl = AclMap::new();
+        acl.insert("did:ma:alice".to_string(), allow(&[CAP_INBOX]));
+
+        // Direct entry, capability granted.
+        assert_eq!(
+            check_cap_decision(&acl, "did:ma:alice", CAP_INBOX),
+            CapabilityDecision::Allowed
+        );
+        // Direct entry, capability not granted — terminal, groups cannot help.
+        assert_eq!(
+            check_cap_decision(&acl, "did:ma:alice", CAP_IPFS),
+            CapabilityDecision::Denied
+        );
+        // No entry at all — a group principal may still match.
+        assert_eq!(
+            check_cap_decision(&acl, "did:ma:bob", CAP_INBOX),
+            CapabilityDecision::NoMatch
+        );
+
+        // Wildcard deny is terminal too.
+        acl.insert("*".to_string(), CapabilityEntry::Deny);
+        assert_eq!(
+            check_cap_decision(&acl, "did:ma:bob", CAP_INBOX),
+            CapabilityDecision::Denied
         );
     }
 }

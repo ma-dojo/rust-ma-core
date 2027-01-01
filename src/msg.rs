@@ -23,6 +23,25 @@ pub const DEFAULT_REPLAY_WINDOW_SECS: u64 = 120;
 pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 30;
 pub const DEFAULT_MESSAGE_TTL_SECS: u64 = 3600;
 
+/// Serialise a 32-byte field as a CBOR byte string (major type 2) rather than
+/// an array of unsigned integers — see `ma-messaging-format-v1.md` §6.
+mod cbor_bytes_32 {
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        let bytes = <serde_bytes::ByteBuf>::deserialize(deserializer)?;
+        let len = bytes.len();
+        bytes
+            .as_ref()
+            .try_into()
+            .map_err(|_| serde::de::Error::invalid_length(len, &"32 bytes"))
+    }
+}
+
 /// Prefix `payload` with a multicodec varint so the codec is self-describing.
 pub fn encode_content(codec: u64, payload: &[u8]) -> Vec<u8> {
     crate::multiformat::multicodec_encode(codec, payload)
@@ -71,8 +90,9 @@ pub struct Headers {
     pub content_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "replyTo")]
     pub reply_to: Option<String>,
-    #[serde(rename = "contentHash")]
+    #[serde(rename = "contentHash", with = "cbor_bytes_32")]
     pub content_hash: [u8; 32],
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
 }
 
@@ -162,7 +182,9 @@ pub struct Message {
     pub content_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "replyTo")]
     pub reply_to: Option<String>,
+    #[serde(with = "serde_bytes")]
     pub content: Vec<u8>,
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
 }
 
@@ -506,11 +528,11 @@ impl ReplayGuard {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
-    #[serde(rename = "mlKemCiphertext")]
+    #[serde(rename = "mlKemCiphertext", with = "serde_bytes")]
     pub ml_kem_ciphertext: Vec<u8>,
-    #[serde(rename = "encryptedContent")]
+    #[serde(rename = "encryptedContent", with = "serde_bytes")]
     pub encrypted_content: Vec<u8>,
-    #[serde(rename = "encryptedHeaders")]
+    #[serde(rename = "encryptedHeaders", with = "serde_bytes")]
     pub encrypted_headers: Vec<u8>,
 }
 
@@ -1160,5 +1182,101 @@ mod tests {
         message
             .verify_with_document(&sender_document)
             .expect("custom type with recipient verifies");
+    }
+
+    #[test]
+    fn message_byte_fields_encode_as_cbor_byte_strings() {
+        let (sender_signing, _, sender_document, _, _, recipient_document) = fixture_documents();
+        let message = Message::new(
+            sender_document.id.clone(),
+            inbox_url(&recipient_document),
+            "application/vnd.ma.message",
+            "text/plain",
+            b"secret",
+            &sender_signing,
+        )
+        .expect("message");
+
+        let value: ciborium::Value =
+            ciborium::de::from_reader(message.encode().expect("encode").as_slice())
+                .expect("decode");
+        let ciborium::Value::Map(entries) = value else {
+            panic!("message must encode as a CBOR map");
+        };
+        for field in ["content", "signature"] {
+            let (_, value) = entries
+                .iter()
+                .find(|(key, _)| matches!(key, ciborium::Value::Text(text) if text == field))
+                .unwrap_or_else(|| panic!("{field} must be present"));
+            assert!(
+                matches!(value, ciborium::Value::Bytes(_)),
+                "{field} must be a CBOR byte string, got {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn headers_encode_content_hash_and_signature_as_cbor_byte_strings() {
+        let (sender_signing, _, sender_document, _, _, recipient_document) = fixture_documents();
+        let message = Message::new(
+            sender_document.id.clone(),
+            inbox_url(&recipient_document),
+            "application/vnd.ma.message",
+            "text/plain",
+            b"secret",
+            &sender_signing,
+        )
+        .expect("message");
+
+        let value: ciborium::Value =
+            ciborium::de::from_reader(message.headers_cbor().expect("headers").as_slice())
+                .expect("decode");
+        let ciborium::Value::Map(entries) = value else {
+            panic!("headers must encode as a CBOR map");
+        };
+        for field in ["contentHash", "signature"] {
+            let (_, value) = entries
+                .iter()
+                .find(|(key, _)| matches!(key, ciborium::Value::Text(text) if text == field))
+                .unwrap_or_else(|| panic!("{field} must be present"));
+            assert!(
+                matches!(value, ciborium::Value::Bytes(_)),
+                "{field} must be a CBOR byte string, got {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn envelope_fields_encode_as_cbor_byte_strings() {
+        let (sender_signing, _, sender_document, _, _, recipient_document) = fixture_documents();
+        let message = Message::new(
+            sender_document.id.clone(),
+            inbox_url(&recipient_document),
+            "application/vnd.ma.message",
+            "text/plain",
+            b"secret",
+            &sender_signing,
+        )
+        .expect("message");
+        let envelope = message
+            .enclose_for(&recipient_document)
+            .expect("message encloses");
+
+        let value: ciborium::Value =
+            ciborium::de::from_reader(envelope.encode().expect("encode").as_slice())
+                .expect("decode");
+        let ciborium::Value::Map(entries) = value else {
+            panic!("envelope must encode as a CBOR map");
+        };
+        for field in ["mlKemCiphertext", "encryptedContent", "encryptedHeaders"] {
+            let (_, value) = entries
+                .iter()
+                .find(|(key, _)| matches!(key, ciborium::Value::Text(text) if text == field))
+                .unwrap_or_else(|| panic!("{field} must be present"));
+            assert!(
+                matches!(value, ciborium::Value::Bytes(_)),
+                "{field} must be a CBOR byte string, got {value:?}"
+            );
+        }
     }
 }

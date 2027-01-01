@@ -218,8 +218,11 @@ mod tests {
         assert_eq!(Message::decode(&payload).expect("raw message"), message);
     }
 
+    // `local` is caller-asserted: `IrohEndpoint::connect_outbox` only sets it
+    // when the recipient's base DID equals the runtime's own base DID
+    // (ma-messaging-format-v1.md §4.2.1). `Outbox` itself trusts the flag.
     #[tokio::test]
-    async fn local_wire_bypasses_encryption_even_for_different_base_dids() {
+    async fn local_flag_bypasses_encryption_for_any_recipient_document() {
         let sender = generate_identity_from_secret([1; 32]).expect("sender identity");
         let recipient = generate_identity_from_secret([2; 32]).expect("recipient identity");
         let message = Message::new(
